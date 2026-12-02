@@ -1,0 +1,47 @@
+# bay-api settings: the documented defaults. Put this machine's values in config.toml
+# beside this file (git-ignored); only the keys you set there replace these.
+# GSPRO_API_CONFIG=<file> names a different override file (tests use it).
+# `python api_config.py` shows what is in effect.
+
+[server]
+port = 7486
+
+[access]
+# Run this only on a network you trust, such as your home LAN. Never forward the port to the
+# internet or use it on guest or public Wi-Fi. A caller whose address is not private,
+# loopback or link-local is refused whatever is set here.
+
+# Who can reach it: "lan" (this PC and your local network, so an iPad or TV can) or "pc"
+# (this PC only).
+network = "lan"
+
+# Web pages that may read it. A browser says which page is asking; any page not named here
+# is refused.
+#   app_ports: this suite's own pages, on this PC: scoreboard, floor, remote. Keep them equal
+#              to those services' ports. [] serves none of them.
+#   origins:   other pages, for something you or someone else builds on the API, each exactly
+#              as the browser sends it, e.g. ["http://localhost:3000"]. There is no wildcard.
+app_ports = [7485, 7483, 7484]
+origins = []
+
+# Programs are not pages: a script on a trusted network can read the API unless a token is
+# set. When it is, every request must send "Authorization: Bearer <token>". The suite's own
+# pages do not send one, so leave it empty if you use them.
+token = ""
+
+[events]
+# /v1/events keeps one connection open per listener.
+poll_seconds = 0.5        # how often a stream looks for new events
+keepalive_seconds = 15    # a comment line is sent this often so proxies do not drop an idle stream
+max_streams = 16          # more listeners than this get 503 too_many_streams
+
+[paths]
+# The projected database of bay-capture. Opened read-only: this service never
+# writes to it. Relative paths are from the folder this file is in.
+db = "../bay-capture/mcp/gspro.sqlite"
+
+[compat]
+# GSPro builds this API has been checked against, with real logs and fixtures.
+# /v1/health compares the builds seen in the database with this list. Leave it empty
+# until a build has a fixture and a passing replay; nothing is verified by default.
+verified = []
