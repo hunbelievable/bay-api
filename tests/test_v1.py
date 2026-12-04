@@ -52,7 +52,7 @@ def setUpModule():
     if run_fixtures is None:
         raise unittest.SkipTest("bay-capture is not beside this repo")
     TMP = Path(tempfile.mkdtemp())
-    for name in ("real_putts", "two_player_nine", "back_to_back", "scramble"):
+    for name in ("real_putts", "two_player_nine", "back_to_back", "scramble", "handicap_pops"):
         d = TMP / name
         d.mkdir()
         db = d / "t.sqlite"
@@ -71,7 +71,7 @@ def setUpModule():
         c.commit()
         c.close()
         DBS["live"] = live / "t.sqlite"
-        for name in ("real_putts", "two_player_nine", "live", "scramble"):   # back_to_back: no scorecards
+        for name in ("real_putts", "two_player_nine", "live", "scramble", "handicap_pops"):   # back_to_back: no scorecards
             conn = sqlite3.connect(DBS[name])
             conn.row_factory = sqlite3.Row
             derive.refresh(conn)
@@ -799,6 +799,47 @@ class Teams(unittest.TestCase):
         self.assertIsNone(self.get("two_player_nine", "stats")["team_skins"])
         self.assertEqual([h["hole"] for h in body["holes"]], sorted(h["hole"] for h in body["holes"]))
         self.assertTrue(body["holes_completed"])
+
+
+class Handicaps(unittest.TestCase):
+    """/v1/rounds/{id}/handicaps, from the capture repo's handicap_pops fixture: a real session, handicaps
+    off and then on (GSPro's own pops, including two strokes; the fixture's profiles are scrubbed, so these
+    players are known from GSPro's log alone)."""
+
+    def get(self, name, index):
+        s = Served(DBS[name])
+        try:
+            rounds = s.get("/v1/rounds")[2]["data"]
+            status, _, body = s.get("/v1/rounds/%s/handicaps" % rounds[index]["id"])
+            self.assertEqual(status, 200, body)
+            return body
+        finally:
+            s.close()
+
+    def test_the_shape_is_pinned(self):
+        body = self.get("handicap_pops", 0)
+        self.assertEqual(set(body), {"round_id", "computed_at", "gspro_counts", "players"})
+        for p in body["players"]:
+            self.assertEqual(set(p), {"index", "name", "hcp", "source", "net_strokes", "net_to_par",
+                                      "net_holes", "holes"})
+            for h in p["holes"]:
+                self.assertEqual(set(h), {"hole", "pops", "gspro_pops", "source", "net"})
+
+    def test_a_round_with_handicaps_on_carries_gsprs_own_pops(self):
+        on = self.get("handicap_pops", 0)                  # newest first
+        self.assertTrue(on["gspro_counts"])
+        joe = next(p for p in on["players"] if p["index"] == 3)
+        self.assertEqual(joe["source"], "gspro_log")
+        got = {h["hole"]: h["gspro_pops"] for h in joe["holes"] if h["gspro_pops"] is not None}
+        self.assertEqual([got[h] for h in (1, 2, 3, 4, 5)], [2, 1, 1, 1, 2])
+
+    def test_a_round_with_handicaps_off_says_so(self):
+        off = self.get("handicap_pops", 1)
+        self.assertFalse(off["gspro_counts"])
+        self.assertTrue(all(p["source"] is None and p["holes"] == [] for p in off["players"]))
+
+    def test_a_scramble_has_no_individual_handicaps(self):
+        self.assertEqual(self.get("scramble", 0)["players"], [])
 
 
 class Security(unittest.TestCase):

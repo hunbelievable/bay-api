@@ -413,6 +413,36 @@ def get_scorecard(cur, uid):
     }
 
 
+def get_handicaps(cur, uid):
+    """A round's handicap strokes (pops) and net scores, as bay-rules computed them. Nothing is worked
+    out here. `players` is empty in a scramble, and lists a player with `hcp` null when nothing is known
+    of their handicap."""
+    r = _round_row(cur, uid)
+    if not _has_table(cur, "context_rounds"):
+        raise ApiError(503, "context_not_ready",
+                       "No scorecards yet: run bay-rules's service over the database.")
+    meta = cur.execute("SELECT computed_at FROM context_rounds WHERE round_uid=?", (uid,)).fetchone()
+    if meta is None or not _has_table(cur, "context_handicaps"):
+        raise ApiError(503, "context_not_ready", "This round's handicaps have not been computed yet.")
+    flag = cur.execute("SELECT gspro_counts FROM context_round_handicap WHERE round_uid=?", (uid,)).fetchone()
+    names = {p["index"]: p["name"] for p in _players(cur, r["round_id"])}
+    pops = {}
+    for h in cur.execute("SELECT * FROM context_pops WHERE round_uid=? ORDER BY player, hole", (uid,)):
+        pops.setdefault(h["player"], []).append({
+            "hole": h["hole"], "pops": h["pops"], "gspro_pops": h["gspro_pops"], "source": h["source"],
+            "net": h["net"]})
+    return {
+        "round_id": uid,
+        "computed_at": epoch(meta["computed_at"]),
+        "gspro_counts": bool(flag["gspro_counts"]) if flag else False,
+        "players": [{
+            "index": p["player"], "name": names.get(p["player"]), "hcp": p["hcp"], "source": p["source"],
+            "net_strokes": p["net_strokes"], "net_to_par": p["net_to_par"], "net_holes": p["net_holes"],
+            "holes": pops.get(p["player"], []),
+        } for p in cur.execute("SELECT * FROM context_handicaps WHERE round_uid=? ORDER BY player", (uid,))],
+    }
+
+
 def _teams(cur, uid):
     """A scramble's teams as bay-rules stored them: members, the team's score on each hole, and how
     many of each member's balls it played. None outside a scramble."""

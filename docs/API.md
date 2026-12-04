@@ -101,6 +101,25 @@ Without bay-rules running the route answers `503 context_not_ready`.
 `par`, `strokes`, `to_par`, `conceded`, `in_progress`) and `balls_used` (`player`, `hole`, `balls`:
 how many of that player's balls the team played there).
 
+## GET /v1/rounds/{id}/handicaps
+
+Handicap strokes (pops) and net scores, computed by bay-rules. `gspro_counts` is true once GSPro
+has logged handicap strokes in the round: the only sign that GSPro itself is counting handicaps (the setup
+toggle is in no readable file). `players` is empty in a scramble.
+
+Per player: `index`, `name`, `hcp` (GSPro's own number: a golfer receiving 8 strokes is -8, a plus
+handicap of 3 is 3; null when nothing is known), `source` (`profile`: from their saved handicap, or
+`gspro_log`: only from GSPro's own lines; null with no handicap), `net_strokes`, `net_to_par`,
+`net_holes` (how many finished holes the net totals cover: fewer than the player has finished means a
+partial total) and `holes`.
+
+Per hole: `hole`, `pops` (strokes taken there, for every hole of the round, played or not; negative
+for a plus handicap), `gspro_pops` (what GSPro logged once the hole was played, else null; it wins over
+the saved handicap's figure), `source` (`gspro` or `computed`) and `net` (strokes less pops, only for a
+finished hole). Pops by saved handicap and stroke index are confirmed against GSPro; plus handicaps and
+courses with fewer than 18 stroke indexes are not yet. Without bay-rules running the route answers
+`503 context_not_ready`.
+
 ## GET /v1/rounds/{id}/stats
 
 Skins and statistics, computed by bay-rules.

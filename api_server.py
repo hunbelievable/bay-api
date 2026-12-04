@@ -10,6 +10,7 @@ Routes (all GET, JSON; see docs/API.md):
     /v1/rounds/{id}
     /v1/rounds/{id}/holes/{hole}
     /v1/rounds/{id}/scorecard
+    /v1/rounds/{id}/handicaps
     /v1/rounds/{id}/stats
     /v1/rounds/{id}/pace
     /v1/events                      server-sent events; ?since=N or Last-Event-ID resumes
@@ -68,6 +69,8 @@ def route(conn, path, params, verified):
         return v1.get_hole(cur, m.group(1).lower(), int(m.group(2)))
     if m := re.fullmatch(r"/v1/rounds/%s/scorecard" % ID, path):
         return v1.get_scorecard(cur, m.group(1).lower())
+    if m := re.fullmatch(r"/v1/rounds/%s/handicaps" % ID, path):
+        return v1.get_handicaps(cur, m.group(1).lower())
     if path == "/v1/events/recent":
         return v1.list_events(cur, params)
     if m := re.fullmatch(r"/v1/rounds/%s/pace" % ID, path):
