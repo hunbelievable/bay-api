@@ -33,14 +33,14 @@ nothing to report or its source has not run.
 |---|---|
 | `server_time` | when this was answered |
 | `round` | the current round (the one with the latest shot, else the latest started), shaped as in `/v1/rounds`; null when none is stored |
-| `turn`, `turn_ready` | the `turn` of `/v1/rounds/{id}/turn`. `turn_ready` false means bay-rules has not worked this round out; true with a null `turn` means nobody is up |
+| `turn`, `turn_ready` | the `turn` of `/v1/rounds/{id}/turn`, its `source` and open `penalty` included. `turn_ready` false means bay-rules has not worked this round out; true with a null `turn` means nobody is up |
 | `last_shot` | the round's latest shot, shaped as in `/v1/shots/{id}` |
-| `screen.lie` | the slope on GSPro's screen: `status`, `up_deg` (+ up, - down), `right_deg` (+ right, - left), `age_s`. Null without screen capture |
+| `screen.lie` | the slope under the ball: `status`, `up_deg` (+ up, - down), `right_deg` (+ right, - left), `age_s`, `source` (`streamer`: GSPro's own event stream, 4.2.2 and later; `screen`: read off the screen; null with no value). Null with neither captured |
 | `screen.wind` | `status`, `speed`, `unit`, `direction_deg` (clockwise from toward the target), `age_s` |
 | `club` | the club GSPro last told the launch monitor: `code`, `name`, `set_at`. Null without wire capture. It can be left from an earlier round: compare `set_at` |
 | `dialog` | a GSPro dialog waiting on a tap in a round in progress: `kind`, `player`, `hole`, `opened_at`, `inferred` |
 
-`status` is the newest screen reading's (`ok`, `moving`, `fading`, `blank`, `no_panel`, ...). While
+For a streamed slope `status` is `ok` and `age_s` counts from the start of the turn. Otherwise `status` is the newest screen reading's (`ok`, `moving`, `fading`, `blank`, `no_panel`, ...). While
 the panel is moving or fading the last still value is given, for a few minutes at most; `age_s` says
 how old a value is, and the values are null when there is none to give.
 
@@ -156,7 +156,8 @@ data: {"seq":412,"type":"shot.recorded","at":1788212345.2,"round_id":"...","data
 | `round.ended` | GSPro said the round is complete | (empty) |
 | `shot.recorded` | a shot has landed and is stored | `shot_id`, `player`, `hole`, `fired_at` |
 | `hole.completed` | a player finished a hole | `player`, `hole`, `strokes`, `to_par`, `conceded` |
-| `turn.changed` | the turn in play moved (only while a round is live) | `hole`, `player`, `rotation`, `on_tee`, `shot_number` |
+| `penalty.opened`, `penalty.cleared` | GSPro's event stream reported water (`hazard`) or out of bounds (`ob`), and later that relief was taken (GSPro 4.2.2 and later) | `kind`, `player`, `hole`, `stroke`; `penalty.cleared` adds `cleared_stroke` and `opened_at` |
+| `turn.changed` | the turn in play moved, or an earlier answer was corrected: the newest one is the turn (only while a round is live) | `hole`, `player`, `rotation`, `on_tee`, `shot_number`, `source`, `penalty` (as in `/turn`, with the `stroke` it was hit at) |
 | `prompt.opened`, `prompt.closed` | a GSPro dialog is waiting on a tap (hazard options, a scramble pick) | `kind`, `player`, `hole` |
 
 `at` is when it happened in GSPro (Unix seconds), `seq` is the order they were recorded. Ids inside
@@ -191,23 +192,26 @@ pause or a break and is left out. Players with no timed shot have nulls and `sho
 
 ## GET /v1/rounds/{id}/turn
 
-The turn in play, computed by bay-rules after every shot. `turn` is null once the round has
-ended, or when nobody is up yet.
+The turn in play, computed by bay-rules after every shot and, on GSPro 4.2.2 and later, whenever
+GSPro's event stream names a new turn. `turn` is null once the round has ended, or when nobody is up yet.
 
 | Field | Meaning |
 |---|---|
+| `source` | who named the player, hole and stroke: `feed` (GSPro's event stream) or `log` (worked out from play: an older GSPro, or the stream could not be relied on) |
+| `penalty` | `null`, or the water or out-of-bounds penalty whose relief is not chosen yet: `kind` (`hazard`, `ob`), `since` (epoch seconds). The penalized player is the one up |
 | `hole`, `par`, `rotation` | the hole the next ball is played on; `classic`, `putt_out`, `play_out` or `scramble` |
 | `player` | who is up (`index`, `name`) |
 | `on_tee`, `on_green`, `lie` | `lie` is where GSPro's own record says the ball rests (null if unknown) |
-| `shot_number`, `to_par` | the stroke they are about to play, and their score to par before this hole |
+| `shot_number`, `to_par` | the stroke they are about to play (null while `penalty` is open: GSPro gives it when relief is chosen), and their score to par before this hole |
 | `tee_box`, `pin_day` | which tee box the round is played from and which pin day GSPro uses, null until known |
 | `distance` | `to_pin_m` and `to_pin_yd` (from the tee box along the hole's route, or from the ball), `hole_flat_yd`, `elevation_to_pin_yd`. Null when the course's geometry was not captured |
 | `order` | everyone in play order, with `done` for those who have finished the hole |
 | `next_up` | who plays after them (`index`, `name`, `hole`), null when it is not settled, on the last hole and in a scramble |
 
 Which tee box, which pin and which route come from the version of the course the round was played on,
-as captured. GSPro does not log whose turn it is: this is worked out from play, so a rotation style
-changed mid-hole can read wrongly until the next shot.
+as captured. GSPro does not log whose turn it is: with `source` `log` it is worked out from play, so a
+rotation style changed mid-hole can read wrongly until the next shot. The rest (distance, lie, order,
+who is next) is worked out from the log either way.
 
 ## GET /v1/rounds/{id}/shots
 
@@ -222,7 +226,7 @@ In the order played, or newest first with `order=desc`. Filters: `player` (index
 | `launch` | `ball_speed_mph`, `vla_deg`, `hla_deg`, `total_spin_rpm`, `spin_axis_deg` (what the launch monitor measured; a mouse-mode shot has no real ball speed) |
 | `result` | `carry_yd` (the monitor's, before GSPro's lie penalty), `roll_ft` (absent on v4), `distance_to_pin_m` (remaining after the ball stops), `first_bounce_surface` (not where it finished), `resting_surface` (where it did, from GSPro's own record of the shot: `Fairway`, `Rough`, `Deep Rough`, `Green`, `Sand`, `Fringe`, `Tee`; null without that record, or when bay-rules has not worked the round out), `position`, `on_green`, `holeout_message` (GSPro's words for a finished hole, else null), `holed`, `putt`, `hazard`, `water`, `mulligan` |
 | `club` | `name`, `speed_mph`, `path_deg`, or null without wire capture |
-| `conditions` | `lie` (`up_deg`, `right_deg`) and `wind` (`speed`, `unit`, `direction_deg`), each with a `status`, or null without screen capture |
+| `conditions` | `lie` (`up_deg`, `right_deg`, `source`: `streamer` or `screen`) and `wind` (`speed`, `unit`, `direction_deg`), each with a `status`, or null with nothing captured |
 
 ## GET /v1/shots/{id}
 

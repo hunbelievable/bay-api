@@ -284,6 +284,13 @@ _SHOTS_OF_ROUND = (
     "WHERE s.round_id = ?) ")
 
 
+def _shots_of_round(cur):
+    """_SHOTS_OF_ROUND, with where the slope came from on a database whose capture records it."""
+    if any(r["name"] == "lie_source" for r in cur.execute("PRAGMA table_info(shot_conditions)").fetchall()):
+        return _SHOTS_OF_ROUND.replace("c.lie_status, ", "c.lie_status, c.lie_source, ")
+    return _SHOTS_OF_ROUND.replace("c.lie_status, ", "c.lie_status, NULL AS lie_source, ")
+
+
 def _resting(cur, round_uid):
     """{shot uid: where it came to rest}, as bay-rules stored it."""
     if not _has_table(cur, "context_shot_lies"):
@@ -330,7 +337,8 @@ def _shot_obj(s, resting):
         "club": ({"name": s["club_name"], "speed_mph": s["club_speed"], "path_deg": s["club_path"]}
                  if has_club else None),
         "conditions": ({
-            "lie": {"status": s["lie_status"], "up_deg": s["up_deg"], "right_deg": s["right_deg"]},
+            "lie": {"status": s["lie_status"], "up_deg": s["up_deg"], "right_deg": s["right_deg"],
+                    "source": s["lie_source"] or (None if s["up_deg"] is None else "screen")},
             "wind": {"status": s["wind_status"], "speed": s["wind_speed"], "unit": s["wind_unit"],
                      "direction_deg": s["wind_dir_deg"]},
         } if has_conditions else None),
@@ -353,7 +361,7 @@ def list_round_shots(cur, uid, params):
     if after:
         where.append("id > ?" if order == "asc" else "id < ?")
         args.append(decode_cursor(after).get("i"))
-    sql = (_SHOTS_OF_ROUND + ("WHERE " + " AND ".join(where) + " " if where else "")
+    sql = (_shots_of_round(cur) + ("WHERE " + " AND ".join(where) + " " if where else "")
            + "ORDER BY id %s LIMIT ?" % order.upper())
     rows = cur.execute(sql, args + [limit + 1]).fetchall()
     more = len(rows) > limit
@@ -369,7 +377,7 @@ def get_shot(cur, uid):
     shot = cur.execute("SELECT id, round_id FROM shots WHERE id=?", (row[0],)).fetchone() if row else None
     if shot is None:
         raise ApiError(404, "not_found", "No shot with that id.")
-    s = cur.execute(_SHOTS_OF_ROUND + "WHERE id = ?", (shot["round_id"], shot["id"])).fetchone()
+    s = cur.execute(_shots_of_round(cur) + "WHERE id = ?", (shot["round_id"], shot["id"])).fetchone()
     if s is None:
         raise ApiError(404, "not_found", "No shot with that id.")
     return _shot_obj(s, _resting(cur, s["round_uid"]))
@@ -512,7 +520,8 @@ def get_stats(cur, uid):
 
 def get_turn(cur, uid):
     """The turn in play for a round, as bay-rules computed it: who is up, from how far, who is next.
-    `turn` is null once the round has ended, or when nobody is up yet."""
+    `turn` is null once the round has ended, or when nobody is up yet. `source` says who named the player,
+    hole and stroke ("feed": GSPro's event stream; "log"), `penalty` the one whose relief is not chosen."""
     r = _round_row(cur, uid)
     if not _has_table(cur, "context_turn"):
         raise ApiError(503, "context_not_ready",
@@ -527,7 +536,11 @@ def get_turn(cur, uid):
     names = {p["index"]: p["name"] for p in _players(cur, r["round_id"])}
     # A player with no stored name still has a label in the turn: bay-rules named them "Player N".
     label = lambda p: names.get(p) or "Player %d" % (p + 1)  # noqa: E731
+    # A database bay-rules last wrote before it took the turn from GSPro's event stream has no source column
+    streamed = "source" in t.keys()
     out["turn"] = {
+        "source": t["source"] if streamed else "log",
+        "penalty": ({"kind": t["penalty"], "since": t["penalty_since"]} if streamed and t["penalty"] else None),
         "hole": t["hole"], "par": t["par"], "rotation": t["rotation"],
         "player": {"index": t["player"], "name": label(t["player"])},
         "on_tee": bool(t["on_tee"]), "on_green": bool(t["on_green"]),
@@ -612,8 +625,11 @@ def get_state(cur):
     _require_ids(cur)
     now = datetime.now(timezone.utc).timestamp()
     live = _live(cur)
+    lie = _screen(live.get("lie"), now, {"up_deg": "up_deg", "right_deg": "right_deg"})
+    if lie is not None:     # "streamer": GSPro's own event stream; else read off the screen
+        lie["source"] = None if lie["up_deg"] is None else live["lie"].get("source", "screen")
     out = {"server_time": now, "round": None, "turn": None, "turn_ready": False, "last_shot": None,
-           "screen": {"lie": _screen(live.get("lie"), now, {"up_deg": "up_deg", "right_deg": "right_deg"}),
+           "screen": {"lie": lie,
                       "wind": _screen(live.get("wind"), now, {"speed": "wind_speed", "unit": "wind_unit",
                                                               "direction_deg": "wind_dir_deg"})},
            "club": None, "dialog": None}
@@ -628,7 +644,7 @@ def get_state(cur):
     out["round"] = _round_obj(cur, r, _synthetic_windows(cur))
     last = cur.execute("SELECT id FROM shots WHERE round_id=? ORDER BY id DESC LIMIT 1", (r["round_id"],)).fetchone()
     if last:
-        s = cur.execute(_SHOTS_OF_ROUND + "WHERE id = ?", (r["round_id"], last["id"])).fetchone()
+        s = cur.execute(_shots_of_round(cur) + "WHERE id = ?", (r["round_id"], last["id"])).fetchone()
         out["last_shot"] = _shot_obj(s, _resting(cur, uid)) if s else None
     try:
         out["turn"] = get_turn(cur, uid)["turn"]

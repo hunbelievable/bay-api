@@ -532,8 +532,10 @@ class Scorecard(unittest.TestCase):
             self.assertEqual(status, 200)
             self.assertEqual(set(body), {"round_id", "computed_at", "turn"})
             t = body["turn"]
-            self.assertEqual(set(t), {"hole", "par", "rotation", "player", "on_tee", "on_green", "lie", "shot_number",
-                                      "to_par", "tee_box", "pin_day", "distance", "order", "next_up"})
+            self.assertEqual(set(t), {"source", "penalty", "hole", "par", "rotation", "player", "on_tee", "on_green",
+                                      "lie", "shot_number", "to_par", "tee_box", "pin_day", "distance", "order",
+                                      "next_up"})
+            self.assertEqual((t["source"], t["penalty"]), ("log", None))       # the fixtures have no event stream
             self.assertEqual(set(t["player"]), {"index", "name"})
             self.assertEqual(set(t["distance"]), {"to_pin_m", "to_pin_yd", "hole_flat_yd", "elevation_to_pin_yd"})
             self.assertEqual(set(t["order"][0]), {"index", "name", "done"})
@@ -541,6 +543,39 @@ class Scorecard(unittest.TestCase):
             self.assertTrue(t["player"]["name"])
         finally:
             live.close()
+
+    def test_turn_from_the_event_stream_says_so_and_names_an_open_penalty(self):
+        db = TMP / "feed_turn.sqlite"
+        shutil.copy(DBS["live"], db)
+        c = sqlite3.connect(db)
+        c.execute("UPDATE context_turn SET source='feed', penalty='ob', penalty_since=1796000000.5, shot_number=NULL")
+        c.commit()
+        c.close()
+        s = Served(db)
+        try:
+            rid = s.get("/v1/rounds")[2]["data"][0]["id"]
+            t = s.get("/v1/rounds/%s/turn" % rid)[2]["turn"]
+            self.assertEqual((t["source"], t["penalty"], t["shot_number"]),
+                             ("feed", {"kind": "ob", "since": 1796000000.5}, None))
+            self.assertEqual(s.get("/v1/state")[2]["turn"], t)
+        finally:
+            s.close()
+
+    def test_turn_of_a_database_from_before_the_event_stream(self):
+        db = TMP / "old_turn.sqlite"
+        shutil.copy(DBS["live"], db)
+        c = sqlite3.connect(db)
+        for column in ("source", "penalty", "penalty_since"):
+            c.execute("ALTER TABLE context_turn DROP COLUMN %s" % column)
+        c.commit()
+        c.close()
+        s = Served(db)
+        try:
+            rid = s.get("/v1/rounds")[2]["data"][0]["id"]
+            status, _, body = s.get("/v1/rounds/%s/turn" % rid)
+            self.assertEqual((status, body["turn"]["source"], body["turn"]["penalty"]), (200, "log", None))
+        finally:
+            s.close()
 
     def test_turn_is_null_once_the_round_has_ended(self):
         rid = self.s.get("/v1/rounds")[2]["data"][0]["id"]        # two_player_nine ended
@@ -650,12 +685,19 @@ class State(unittest.TestCase):
         self.assertEqual((wind["speed"], wind["unit"], wind["direction_deg"]), (12, "MPH", 90))
         self.assertEqual((body["club"]["name"], set(body["club"])), ("7 Iron", {"code", "name", "set_at"}))
 
+    def test_the_slope_says_where_it_came_from(self):
+        reading = {"status": "ok", "values": {"up_deg": 2.4, "right_deg": -0.6}, "value_at": self.at(7),
+                   "expires_at": None, "read_at": self.at(7)}
+        for stored, source in (({}, "screen"), ({"source": "streamer"}, "streamer")):
+            body, _ = self.served(live={"lie": {**reading, **stored}})
+            self.assertEqual(body["screen"]["lie"]["source"], source)
+
     def test_a_carried_value_past_its_time_is_left_out(self):
         body, _ = self.served(live={"lie": {
             "status": "moving", "values": {"up_deg": 2.4, "right_deg": -0.6}, "value_at": self.at(600),
             "expires_at": self.at(300), "read_at": self.at(590)}})
         self.assertEqual(body["screen"]["lie"], {"status": "moving", "up_deg": None, "right_deg": None,
-                                                 "age_s": None})
+                                                 "age_s": None, "source": None})
 
     def test_a_dialog_gspro_logged(self):
         body, _ = self.served(sql=[
