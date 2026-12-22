@@ -33,7 +33,7 @@ token = ""
 # /v1/events keeps one connection open per listener.
 poll_seconds = 0.5        # how often a stream looks for new events
 keepalive_seconds = 15    # a comment line is sent this often so proxies do not drop an idle stream
-max_streams = 16          # more listeners than this get 503 too_many_streams
+max_streams = 64          # more listeners than this get 503 too_many_streams; each one is a waiting thread
 
 [paths]
 # The projected database of bay-capture. Opened read-only: this service never

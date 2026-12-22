@@ -7,6 +7,7 @@ The key-set tests pin the shape of every response: change one on purpose, in a v
 and update the test with it.
 """
 import http.client
+import io
 import json
 import os
 import sqlite3
@@ -723,16 +724,48 @@ class State(unittest.TestCase):
         self.assertEqual((body["turn"], body["turn_ready"]), (None, False))
         self.assertIsNotNone(body["last_shot"])
 
+    @unittest.skipIf(derive is None, "bay-rules is not beside this repo")
+    def test_the_club_and_screen_events_say_what_state_draws(self):
+        """club.changed and screen.changed (bay-rules) carry /v1/state's club and screen values, so a page
+        drawing them can wait for the event instead of polling /v1/state."""
+        d = Path(tempfile.mkdtemp(dir=TMP))
+        db = d / "t.sqlite"
+        shutil.copy(DBS["live"], db)
+        c = sqlite3.connect(db)
+        c.row_factory = sqlite3.Row
+        for key, value in {
+                "lie": {"status": "ok", "values": {"up_deg": 2.4, "right_deg": -0.6}, "value_at": self.at(7),
+                        "expires_at": None, "read_at": self.at(7), "source": "screen"},
+                "wind": {"status": "ok", "values": {"wind_speed": 12, "wind_unit": "MPH", "wind_dir_deg": 90},
+                         "value_at": self.at(5), "expires_at": None, "read_at": self.at(5)},
+                "club": {"code": "I7", "name": "7 Iron", "set_at": self.at(3)}}.items():
+            c.execute("INSERT OR REPLACE INTO live_state VALUES (?,?,?)", (key, json.dumps(value), "2027-01-01"))
+        c.commit()
+        derive.refresh(c)
+        c.close()
+        s = Served(db)
+        try:
+            state = s.get("/v1/state")[2]
+            got = {e["type"]: e for e in s.get("/v1/events/recent?since=0&limit=500")[2]["data"]}
+        finally:
+            s.close()
+        club, screen = got["club.changed"], got["screen.changed"]
+        self.assertEqual((club["data"], club["at"], club["round_id"]),
+                         (state["club"], state["club"]["set_at"], state["round"]["id"]))
+        drawn = {k: {f: v for f, v in r.items() if f not in ("status", "age_s", "source")}
+                 for k, r in state["screen"].items()}
+        self.assertEqual(screen["data"], drawn)
+
     def test_a_database_from_before_live_state(self):
         body, _ = self.served(sql=["DROP TABLE live_state"])
         self.assertEqual((body["screen"], body["club"]), ({"lie": None, "wind": None}, None))
 
     def test_where_the_last_shot_came_to_rest(self):
         body, _ = self.served(sql=[
-            "INSERT OR REPLACE INTO context_shot_lies SELECT r.uid, u.uid, 'Fringe' FROM shots s "
+            "INSERT OR REPLACE INTO context_shot_lies SELECT r.uid, u.uid, 'Semi Rough' FROM shots s "
             "JOIN uid_index u ON u.kind='shot' AND u.row_id=s.id "
             "JOIN uid_index r ON r.kind='round' AND r.row_id=s.round_id ORDER BY s.id DESC LIMIT 1"])
-        self.assertEqual(body["last_shot"]["result"]["resting_surface"], "Fringe")
+        self.assertEqual(body["last_shot"]["result"]["resting_surface"], "Semi Rough")
 
     def test_no_rounds_yet(self):
         body, _ = self.served(sql=["DELETE FROM rounds"])
@@ -982,6 +1015,100 @@ class Security(unittest.TestCase):
         with self.assertRaises(Exception):
             conn.execute("DELETE FROM shots")
         conn.close()
+
+
+@unittest.skipIf(derive is None, "bay-rules is not beside this repo")
+class Present(unittest.TestCase):
+    """The round at hand is answered fast: kept until the database changes, with an ETag a poller sends
+    back to be told 304."""
+
+    def setUp(self):
+        d = Path(tempfile.mkdtemp(dir=TMP))
+        self.db = d / "t.sqlite"
+        shutil.copy(DBS["live"], self.db)
+        self.writer = sqlite3.connect(self.db)
+        self.writer.execute("PRAGMA journal_mode=WAL")          # as the capture project runs it
+        self.s = Served(self.db)
+
+    def tearDown(self):
+        self.s.close()
+        self.writer.close()
+
+    def write(self, *sql):
+        for statement in sql:
+            self.writer.execute(*statement) if isinstance(statement, tuple) else self.writer.execute(statement)
+        self.writer.commit()
+
+    def test_an_answer_is_kept_until_the_database_changes(self):
+        _, h1, first = self.s.get("/v1/state")
+        _, h2, again = self.s.get("/v1/state")
+        self.assertIsNone(first["club"])
+        self.assertEqual(h1["ETag"], h2["ETag"])                 # the clock moved, nothing drawn did
+        self.assertGreater(again["server_time"], first["server_time"])
+        self.write(("INSERT OR REPLACE INTO live_state VALUES (?,?,?)",
+                    ("club", json.dumps({"code": "I7", "name": "7 Iron", "set_at": "2027-01-01T00:00:00+00:00"}),
+                     "2027-01-01")))
+        _, h3, after = self.s.get("/v1/state")
+        self.assertEqual(after["club"]["name"], "7 Iron")
+        self.assertNotEqual(h3["ETag"], h1["ETag"])
+
+    def test_a_poller_that_sends_the_etag_back_is_told_304_until_something_changed(self):
+        _, h, _ = self.s.get("/v1/state")
+        status, h304, body = self.s.get("/v1/state", {"If-None-Match": h["ETag"]})
+        self.assertEqual((status, h304["ETag"], body), (304, h["ETag"], None))
+        self.assertEqual(self.s.get("/v1/state", {"If-None-Match": '"other"'})[0], 200)
+        self.write("UPDATE context_turn SET hole = 6")
+        status, h2, body = self.s.get("/v1/state", {"If-None-Match": h["ETag"]})
+        self.assertEqual((status, body["turn"]["hole"]), (200, 6))
+        self.assertNotEqual(h2["ETag"], h["ETag"])
+
+    def test_a_rounds_own_answers_are_kept_and_tagged_too(self):
+        rid = self.s.get("/v1/state")[2]["round"]["id"]
+        _, h, card = self.s.get("/v1/rounds/%s/turn" % rid)
+        self.assertEqual(self.s.get("/v1/rounds/%s/turn" % rid, {"If-None-Match": h["ETag"]})[0], 304)
+        self.write("UPDATE context_turn SET hole = 7")
+        status, _, body = self.s.get("/v1/rounds/%s/turn" % rid, {"If-None-Match": h["ETag"]})
+        self.assertEqual((status, body["turn"]["hole"]), (200, 7))
+
+    def test_serving_never_holds_back_a_checkpoint(self):
+        for _ in range(3):
+            self.s.get("/v1/state")
+            self.write("UPDATE context_turn SET hole = hole")
+        busy, frames, done = self.writer.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+        self.assertEqual((busy, frames, done), (0, 0, 0))
+
+    def test_a_caller_that_hangs_up_is_one_quiet_line(self):
+        err = io.StringIO()
+        gone = ConnectionAbortedError(10053, "gone")
+        with mock.patch.object(api_server.v1, "render_state", side_effect=gone), mock.patch.object(sys, "stderr", err):
+            with self.assertRaises(Exception):          # the server just closes: no 500 is sent
+                urllib.request.urlopen("http://127.0.0.1:%d/v1/state" % self.s.port)
+        log = err.getvalue()
+        self.assertIn("went away", log)
+        self.assertNotIn("internal error", log)
+        self.assertNotIn("Traceback", log)
+
+    def test_the_server_logs_a_hang_up_mid_answer_without_a_traceback(self):
+        err = io.StringIO()
+        with mock.patch.object(sys, "stderr", err):
+            try:
+                raise ConnectionAbortedError(10053, "gone")
+            except ConnectionAbortedError:
+                self.s.server.handle_error(None, ("127.0.0.1", 1))
+        self.assertEqual(err.getvalue(), "[api] 127.0.0.1 went away" + chr(10))
+
+    def test_a_page_may_send_the_etag_back(self):
+        s = Served(self.db, app_ports=[7483])
+        try:
+            host = "127.0.0.1:%d" % s.port
+            _, h, _ = s.get("/v1/state", {"Host": host, "Origin": "http://127.0.0.1:7483"})
+            self.assertEqual(h["Access-Control-Expose-Headers"], "ETag")
+            req = urllib.request.Request("http://%s/v1/state" % host, method="OPTIONS",
+                                         headers={"Origin": "http://127.0.0.1:7483"})
+            with urllib.request.urlopen(req) as r:
+                self.assertIn("If-None-Match", r.headers["Access-Control-Allow-Headers"])
+        finally:
+            s.close()
 
 
 if __name__ == "__main__":

@@ -11,6 +11,14 @@ following page. `limit` is 1 to 500 (default 100).
 For trusted networks only. Who is served is set in `[access]` (see the README): a web page that is
 not allowed, or a caller from a public address, gets `forbidden`.
 
+Polling: `/v1/state` and everything under one round (`/v1/rounds/{id}` and its parts, `/v1/shots/{id}`)
+are kept until the database changes, so polling them often is cheap. Each answer carries an `ETag`; send
+it back as `If-None-Match` and the answer is `304 Not Modified`, with no body, until it has changed. A web
+page may send it (the header is allowed and `ETag` is exposed to the suite's pages). `/v1/state`'s tag
+leaves out what moves with the clock alone (`server_time` and the screen readings' `age_s`), so a 304
+means nothing else changed. A program that sends no `If-None-Match` gets 200 with a fresh body, as before.
+The list of rounds is history: it is not kept, and nothing should poll it.
+
 Errors: `{"error": {"code": "...", "message": "..."}}` with these codes: `not_found` (404),
 `bad_parameter` and `bad_cursor` (400), `unauthorized` (401), `forbidden` (403), `method_not_allowed` (405),
 `ids_not_ready` and `database_unavailable` (503), `internal` (500).
@@ -155,20 +163,25 @@ data: {"seq":412,"type":"shot.recorded","at":1788212345.2,"round_id":"...","data
 | `round.started` | a round began | `course`, `gspro_version` |
 | `round.ended` | GSPro said the round is complete | (empty) |
 | `shot.recorded` | a shot has landed and is stored | `shot_id`, `player`, `hole`, `fired_at` |
+| `shot.rested` | GSPro's own record of a shot named where the ball came to rest, usually a moment after `shot.recorded`; none if no record ever matches the shot | `shot_id`, `player`, `hole`, `resting_surface` |
 | `hole.completed` | a player finished a hole | `player`, `hole`, `strokes`, `to_par`, `conceded` |
 | `penalty.opened`, `penalty.cleared` | GSPro's event stream reported water (`hazard`) or out of bounds (`ob`), and later that relief was taken (GSPro 4.2.2 and later) | `kind`, `player`, `hole`, `stroke`; `penalty.cleared` adds `cleared_stroke` and `opened_at` |
 | `turn.changed` | the turn in play moved, or an earlier answer was corrected: the newest one is the turn (only while a round is live) | `hole`, `player`, `rotation`, `on_tee`, `shot_number`, `source`, `penalty` (as in `/turn`, with the `stroke` it was hit at) |
 | `prompt.opened`, `prompt.closed` | a GSPro dialog is waiting on a tap (hazard options, a scramble pick) | `kind`, `player`, `hole` |
+| `club.changed` | the club GSPro hands the launch monitor changed (only while a round is live; the same club sent again is no change). Each round's first one says the club in effect when it began | `code`, `name`, `set_at`: `/v1/state`'s `club`. `at` is `set_at` |
+| `screen.changed` | what a page draws of the screen readings changed (only while a round is live): a new slope or wind, or a carried reading passing its time. A reading's `status` and `age_s` changing is no event, so a panel that moves and settles on the same numbers says nothing | `lie` (`up_deg`, `right_deg`) and `wind` (`speed`, `unit`, `direction_deg`), each as `/v1/state`'s `screen` has it without `status`, `age_s` and `source`; null when never read, all nulls once a carried value has expired. `at` is when the newest changed reading was taken (or expired) |
 
 `at` is when it happened in GSPro (Unix seconds), `seq` is the order they were recorded. Ids inside
 `data` are the same UUIDs the rest of the API uses; fetch `/v1/shots/{id}` or `/v1/rounds/{id}/stats`
-for the detail.
+for the detail. `shot.rested` is written only for the round in play. `club.changed` and `screen.changed` follow what GSPro shows now: they are written as the scoring service sees the change (every half second by default), so a page that draws the club, slope or wind can read `/v1/state` on them instead of polling it.
 
 **Resuming.** A new listener starts from now, so it is not flooded with history; `?since=0` asks for
 everything. A reconnecting browser sends `Last-Event-ID` itself and picks up after the last event it saw,
 or pass `?since=N`. Events are never renumbered, even if the capture project replays its history.
-The stream sends a `: keepalive` comment every 15 seconds when idle. Too many listeners get
-`503 too_many_streams`.
+The stream sends a `: keepalive` comment every 15 seconds when idle. One reader in the server watches the
+log for every open stream and wakes them when something is written, so a listener costs a waiting
+connection, not a database query every half second; `[events] max_streams` (64) is the limit, and more
+listeners than that get `503 too_many_streams`.
 
 **What it does not say.** A shot is stored only once it has come to rest, so there is no event for the
 moment it is fired: `shot.recorded` carries `fired_at` for that. `hole.completed` is announced once; if a
@@ -224,7 +237,7 @@ In the order played, or newest first with `order=desc`. Filters: `player` (index
 | `running_score` | GSPro's running score after the shot. Not a hole result: a hole is only a result once the player has finished it |
 | `fired_at`, `recorded_at` | the strike as logged, and when GSPro finished logging the shot |
 | `launch` | `ball_speed_mph`, `vla_deg`, `hla_deg`, `total_spin_rpm`, `spin_axis_deg` (what the launch monitor measured; a mouse-mode shot has no real ball speed) |
-| `result` | `carry_yd` (the monitor's, before GSPro's lie penalty), `roll_ft` (absent on v4), `distance_to_pin_m` (remaining after the ball stops), `first_bounce_surface` (not where it finished), `resting_surface` (where it did, from GSPro's own record of the shot: `Fairway`, `Rough`, `Deep Rough`, `Green`, `Sand`, `Fringe`, `Tee`; null without that record, or when bay-rules has not worked the round out), `position`, `on_green`, `holeout_message` (GSPro's words for a finished hole, else null), `holed`, `putt`, `hazard`, `water`, `mulligan` |
+| `result` | `carry_yd` (the monitor's, before GSPro's lie penalty), `roll_ft` (absent on v4), `distance_to_pin_m` (remaining after the ball stops), `first_bounce_surface` (not where it finished), `resting_surface` (where it did, from GSPro's own record of the shot: `Fairway`, `Rough`, `Deep Rough`, `Green`, `Sand`, `Semi Rough`, `Tee`; null without that record, or when bay-rules has not worked the round out), `position`, `on_green`, `holeout_message` (GSPro's words for a finished hole, else null), `holed`, `putt`, `hazard`, `water`, `mulligan` |
 | `club` | `name`, `speed_mph`, `path_deg`, or null without wire capture |
 | `conditions` | `lie` (`up_deg`, `right_deg`, `source`: `streamer` or `screen`) and `wind` (`speed`, `unit`, `direction_deg`), each with a `status`, or null with nothing captured |
 

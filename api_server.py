@@ -19,6 +19,11 @@ Routes (all GET, JSON; see docs/API.md):
     /v1/rounds/{id}/shots           ?player=&hole=&order=asc|desc&limit=&after=
     /v1/shots/{id}
 
+/v1/state and the per-round answers are kept until the database changes (PRAGMA data_version), so
+pollers between two writes cost a lookup. Each carries an ETag; a caller that sends it back in
+If-None-Match gets 304 until something changed. /v1/state's tag leaves out what moves with the clock
+alone (server_time, the screen readings' age_s).
+
 For trusted networks only. [access] in config says who reaches it (this PC, or the local
 network), which web pages may read it, and whether a bearer token is needed. Callers from a
 public address are refused. The database is opened read-only. Errors are
@@ -27,6 +32,7 @@ public address are refused. The database is opened read-only. Errors are
 import hmac
 import ipaddress
 import json
+import os
 import re
 import sqlite3
 import sys
@@ -52,6 +58,88 @@ def connect(path):
     conn = sqlite3.connect(db_uri(path), uri=True, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     return conn
+
+
+# Answers that depend on the database alone, kept until it changes: everything about one round, and
+# /v1/state (whose clock-dependent parts are rendered per request). Lists of rounds and /v1/health are not
+# kept: the first reads history, which nothing polls, the second is cheap and carries the time.
+CACHED = re.compile(r"/v1/state|/v1/rounds/%s(/(holes/[0-9]{1,2}|scorecard|handicaps|stats|pace|turn"
+                    r"|shots))?|/v1/shots/%s" % (ID, ID))
+CACHE_ENTRIES = 256         # the newest answers kept; a round has about a dozen
+CACHE_MAX_AGE_S = 30.0      # rebuilt at least this often, whatever the database says
+GONE = (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)    # the caller hung up
+
+
+class Answers:
+    """The cache: answers built since the database last changed. PRAGMA data_version, asked on a connection
+    of its own that never reads anything else (so it never holds a read open and never holds back a
+    checkpoint), changes whenever another connection commits. Each key is built by one thread at a time;
+    the others wait for its answer."""
+
+    def __init__(self, db_path):
+        self.db_path = db_path
+        self.lock = threading.Lock()
+        self.watch = None
+        self.entries = {}       # key -> (data_version, built monotonic, value)
+        self.building = {}      # key -> lock
+
+    def version(self):
+        """The database's change counter, or None when it cannot be read (then nothing is kept)."""
+        with self.lock:
+            try:
+                if self.watch is None:
+                    if not os.path.exists(self.db_path):
+                        return None
+                    self.watch = connect(self.db_path)
+                return self.watch.execute("PRAGMA data_version").fetchall()[0][0]
+            except sqlite3.Error:
+                if self.watch is not None:
+                    self.watch.close()
+                self.watch = None
+                return None
+
+    def get(self, key, build):
+        """The value kept for `key` while the database is unchanged, else build() (and keep it)."""
+        version = self.version()
+        if version is None:
+            return build()
+        with self.lock:
+            gate = self.building.setdefault(key, threading.Lock())
+        with gate:
+            with self.lock:
+                hit = self.entries.get(key)
+            if hit and hit[0] == version and time.monotonic() - hit[1] < CACHE_MAX_AGE_S:
+                return hit[2]
+            value = build()
+            with self.lock:
+                self.entries.pop(key, None)
+                self.entries[key] = (version, time.monotonic(), value)
+                while len(self.entries) > CACHE_ENTRIES:
+                    old = next(iter(self.entries))
+                    del self.entries[old]
+                    self.building.pop(old, None)
+            return value
+
+    def close(self):
+        with self.lock:
+            if self.watch is not None:
+                self.watch.close()
+            self.watch = None
+            self.entries.clear()
+
+
+def build(db_path, path, params, verified):
+    """route() on a connection of its own, closed after."""
+    try:
+        conn = connect(db_path)
+    except sqlite3.OperationalError:
+        raise v1.ApiError(503, "database_unavailable", "The database cannot be opened.")
+    try:
+        if path == "/v1/state":
+            return v1.state_parts(conn.cursor())
+        return route(conn, path, params, verified)
+    finally:
+        conn.close()
 
 
 def route(conn, path, params, verified):
@@ -86,7 +174,57 @@ def route(conn, path, params, verified):
     raise v1.ApiError(404, "not_found", "No such route.")
 
 
-DEFAULT_EVENTS = {"poll_seconds": 0.5, "keepalive_seconds": 15.0, "max_streams": 16}
+DEFAULT_EVENTS = {"poll_seconds": 0.5, "keepalive_seconds": 15.0, "max_streams": 64}
+
+
+class EventHub:
+    """One reader of the event log for every open stream. A thread looks for a newer event every poll_seconds
+    (one cheap MAX(seq) on its own connection) and wakes the streams; a stream reads the log only when there is
+    something after its own point. So a listener costs a waiting thread, not a query every half second, and
+    many screens can listen at once. Started by the first stream; a daemon thread, it ends with the process."""
+
+    def __init__(self, db_path, poll_seconds):
+        self.db_path, self.poll = db_path, float(poll_seconds)
+        self.latest = None          # the newest seq seen; None until the first look
+        self.changed = threading.Condition()
+        self.started = False
+        self.start_lock = threading.Lock()
+
+    def _look(self, conn):
+        try:
+            n = v1.latest_event_seq(conn.cursor())
+        except sqlite3.Error:
+            return                  # the table is not there yet, or the database is busy: look again soon
+        if n != self.latest:
+            with self.changed:
+                self.latest = n
+                self.changed.notify_all()
+
+    def _run(self):
+        conn = None
+        while True:
+            try:
+                if conn is None:
+                    conn = connect(self.db_path)
+                self._look(conn)
+            except sqlite3.Error:
+                conn = None
+            time.sleep(self.poll)
+
+    def start(self):
+        with self.start_lock:
+            if not self.started:
+                self.started = True
+                threading.Thread(target=self._run, name="event-hub", daemon=True).start()
+
+    def wait_after(self, seq, timeout):
+        """Until an event after `seq` is known, or `timeout` seconds. True when there may be one to read."""
+        self.start()
+        with self.changed:
+            if self.latest is not None and self.latest > seq:
+                return True
+            self.changed.wait(timeout)
+            return self.latest is None or self.latest > seq
 
 
 class ApiServer(ThreadingHTTPServer):
@@ -100,6 +238,19 @@ class ApiServer(ThreadingHTTPServer):
         self.stopping.set()
         super().shutdown()
 
+    def server_close(self):
+        super().server_close()
+        answers = getattr(self, "answers", None)
+        if answers is not None:
+            answers.close()
+
+    def handle_error(self, request, client_address):
+        """A caller that hung up mid-answer is one quiet line, not a traceback."""
+        if isinstance(sys.exc_info()[1], GONE):
+            sys.stderr.write("[api] %s went away\n" % client_address[0])
+            return
+        super().handle_error(request, client_address)
+
 
 def trusted_address(address):
     """Whether a caller's address is on this PC or a private network."""
@@ -110,9 +261,11 @@ def trusted_address(address):
     return ip.is_private or ip.is_loopback or ip.is_link_local or (ip.version == 4 and ip in SHARED_SPACE)
 
 
-def make_handler(db_path, token, origins, verified, events=None, app_ports=()):
+def make_handler(db_path, token, origins, verified, events=None, app_ports=(), answers=None):
     ev = dict(DEFAULT_EVENTS, **(events or {}))
     streams = threading.BoundedSemaphore(int(ev["max_streams"]))
+    hub = EventHub(db_path, ev["poll_seconds"])
+    answers = answers or Answers(db_path)
 
     class Handler(webguard.Guard, BaseHTTPRequestHandler):
         server_version = "bay-api"
@@ -134,21 +287,41 @@ def make_handler(db_path, token, origins, verified, events=None, app_ports=()):
             origin = self.headers.get("Origin")
             if origin and (origin in origins or self._suite_page(origin)):
                 self.send_header("Access-Control-Allow-Origin", origin)
+                self.send_header("Access-Control-Expose-Headers", "ETag")     # so a page can send it back
             self.send_header("Vary", "Origin")
 
         def _suite_page(self, origin):
             return bool(app_ports) and webguard.refusal(
                 self.headers.get_all("Host"), [origin], tuple(app_ports)) is None
 
-        def _send(self, status, body):
+        def _send(self, status, body, etag=None):
             data = json.dumps(body, separators=(",", ":")).encode()
             self.send_response(status)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(data)))
             self.send_header("Cache-Control", "no-store")
+            if etag:
+                self.send_header("ETag", etag)
             self._cors()
             self.end_headers()
             self.wfile.write(data)
+
+        def _not_modified(self, etag):
+            self.send_response(304)
+            self.send_header("ETag", etag)
+            self.send_header("Cache-Control", "no-store")
+            self._cors()
+            self.end_headers()
+
+        def _answer(self, path, params):
+            """(body, etag) for a GET of `path`: kept answers while the database is unchanged."""
+            if not CACHED.fullmatch(path):
+                return build(db_path, path, params, verified), None
+            key = path + "?" + "&".join("%s=%s" % (k, v) for k, vs in sorted(params.items()) for v in vs)
+            if path == "/v1/state":
+                body = v1.render_state(answers.get(key, lambda: build(db_path, path, params, verified)))
+                return body, v1.state_etag(body)
+            return answers.get(key, lambda: (lambda b: (b, v1.etag(b)))(build(db_path, path, params, verified)))
 
         def _error(self, status, code, message):
             self._send(status, {"error": {"code": code, "message": message}})
@@ -163,7 +336,8 @@ def make_handler(db_path, token, origins, verified, events=None, app_ports=()):
             self.send_response(204)
             self._cors()
             self.send_header("Access-Control-Allow-Methods", "GET, OPTIONS")
-            self.send_header("Access-Control-Allow-Headers", "Authorization")
+            self.send_header("Access-Control-Allow-Headers", "Authorization, If-None-Match")
+            self.send_header("Access-Control-Max-Age", "600")     # a poller is not asked again every request
             self.send_header("Content-Length", "0")
             self.end_headers()
 
@@ -196,8 +370,9 @@ def make_handler(db_path, token, origins, verified, events=None, app_ports=()):
                     self.wfile.write(b"retry: 2000\n\n")
                     self.wfile.flush()
                     quiet_since = time.monotonic()
+                    fresh = True        # read once at the start: the hub may not have looked yet
                     while not self.server.stopping.is_set():
-                        batch = v1.events_after(cur, since, 100)
+                        batch = v1.events_after(cur, since, 100) if fresh else []
                         for e in batch:
                             self.wfile.write(("id: %d\nevent: %s\ndata: %s\n\n"
                                               % (e["seq"], e["type"], json.dumps(e, separators=(",", ":")))).encode())
@@ -210,7 +385,9 @@ def make_handler(db_path, token, origins, verified, events=None, app_ports=()):
                             self.wfile.write(b": keepalive\n\n")
                             self.wfile.flush()
                             quiet_since = time.monotonic()
-                        self.server.stopping.wait(float(ev["poll_seconds"]))
+                        # the hub wakes this when something newer is written; the short timeout is
+                        # only so a server shutdown or a keepalive is not held up
+                        fresh = hub.wait_after(since, min(1.0, float(ev["keepalive_seconds"])))
                 except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
                     pass        # the listener went away
                 finally:
@@ -239,20 +416,21 @@ def make_handler(db_path, token, origins, verified, events=None, app_ports=()):
                     sys.stderr.write("[api] internal error on %s: %r\n" % (self.path, e))
                 return
             try:
-                try:
-                    conn = connect(db_path)
-                except sqlite3.OperationalError:
-                    raise v1.ApiError(503, "database_unavailable", "The database cannot be opened.")
-                try:
-                    body = route(conn, parsed.path.rstrip("/") or "/", parse_qs(parsed.query), verified)
-                finally:
-                    conn.close()
-                self._send(200, body)
+                body, etag = self._answer(parsed.path.rstrip("/") or "/", parse_qs(parsed.query))
+                if etag and etag in [t.strip() for t in self.headers.get("If-None-Match", "").split(",")]:
+                    self._not_modified(etag)
+                else:
+                    self._send(200, body, etag)
+            except GONE:
+                sys.stderr.write("[api] %s went away during %s\n" % (self.client_address[0], self.path))
             except v1.ApiError as e:
                 self._error(e.status, e.code, e.message)
             except Exception as e:  # never leak SQL, paths or tracebacks to a client
                 sys.stderr.write("[api] internal error on %s: %r\n" % (self.path, e))
-                self._error(500, "internal", "Internal error.")
+                try:
+                    self._error(500, "internal", "Internal error.")
+                except GONE:
+                    pass
 
         def _read_only(self):
             self.send_response(405)
@@ -270,8 +448,11 @@ def make_handler(db_path, token, origins, verified, events=None, app_ports=()):
 
 
 def make_server(host, port, db_path, token="", origins=(), verified=(), events=None, app_ports=()):
-    return ApiServer((host, port), make_handler(db_path, token, list(origins), list(verified), events,
-                                                tuple(app_ports)))
+    answers = Answers(db_path)
+    server = ApiServer((host, port), make_handler(db_path, token, list(origins), list(verified), events,
+                                                  tuple(app_ports), answers))
+    server.answers = answers
+    return server
 
 
 def access_settings(get):
