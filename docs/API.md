@@ -11,6 +11,14 @@ following page. `limit` is 1 to 500 (default 100).
 For trusted networks only. Who is served is set in `[access]` (see the README): a web page that is
 not allowed, or a caller from a public address, gets `forbidden`.
 
+Polling: `/v1/state` and everything under one round (`/v1/rounds/{id}` and its parts, `/v1/shots/{id}`)
+are kept until the database changes, so polling them often is cheap. Each answer carries an `ETag`; send
+it back as `If-None-Match` and the answer is `304 Not Modified`, with no body, until it has changed. A web
+page may send it (the header is allowed and `ETag` is exposed to the suite's pages). `/v1/state`'s tag
+leaves out what moves with the clock alone (`server_time` and the screen readings' `age_s`), so a 304
+means nothing else changed. A program that sends no `If-None-Match` gets 200 with a fresh body, as before.
+The list of rounds is history: it is not kept, and nothing should poll it.
+
 Errors: `{"error": {"code": "...", "message": "..."}}` with these codes: `not_found` (404),
 `bad_parameter` and `bad_cursor` (400), `unauthorized` (401), `forbidden` (403), `method_not_allowed` (405),
 `ids_not_ready` and `database_unavailable` (503), `internal` (500).
@@ -167,8 +175,10 @@ for the detail.
 **Resuming.** A new listener starts from now, so it is not flooded with history; `?since=0` asks for
 everything. A reconnecting browser sends `Last-Event-ID` itself and picks up after the last event it saw,
 or pass `?since=N`. Events are never renumbered, even if the capture project replays its history.
-The stream sends a `: keepalive` comment every 15 seconds when idle. Too many listeners get
-`503 too_many_streams`.
+The stream sends a `: keepalive` comment every 15 seconds when idle. One reader in the server watches the
+log for every open stream and wakes them when something is written, so a listener costs a waiting
+connection, not a database query every half second; `[events] max_streams` (64) is the limit, and more
+listeners than that get `503 too_many_streams`.
 
 **What it does not say.** A shot is stored only once it has come to rest, so there is no event for the
 moment it is fired: `shot.recorded` carries `fired_at` for that. `hole.completed` is announced once; if a
@@ -224,7 +234,7 @@ In the order played, or newest first with `order=desc`. Filters: `player` (index
 | `running_score` | GSPro's running score after the shot. Not a hole result: a hole is only a result once the player has finished it |
 | `fired_at`, `recorded_at` | the strike as logged, and when GSPro finished logging the shot |
 | `launch` | `ball_speed_mph`, `vla_deg`, `hla_deg`, `total_spin_rpm`, `spin_axis_deg` (what the launch monitor measured; a mouse-mode shot has no real ball speed) |
-| `result` | `carry_yd` (the monitor's, before GSPro's lie penalty), `roll_ft` (absent on v4), `distance_to_pin_m` (remaining after the ball stops), `first_bounce_surface` (not where it finished), `resting_surface` (where it did, from GSPro's own record of the shot: `Fairway`, `Rough`, `Deep Rough`, `Green`, `Sand`, `Fringe`, `Tee`; null without that record, or when bay-rules has not worked the round out), `position`, `on_green`, `holeout_message` (GSPro's words for a finished hole, else null), `holed`, `putt`, `hazard`, `water`, `mulligan` |
+| `result` | `carry_yd` (the monitor's, before GSPro's lie penalty), `roll_ft` (absent on v4), `distance_to_pin_m` (remaining after the ball stops), `first_bounce_surface` (not where it finished), `resting_surface` (where it did, from GSPro's own record of the shot: `Fairway`, `Rough`, `Deep Rough`, `Green`, `Sand`, `Semi Rough`, `Tee`; null without that record, or when bay-rules has not worked the round out), `position`, `on_green`, `holeout_message` (GSPro's words for a finished hole, else null), `holed`, `putt`, `hazard`, `water`, `mulligan` |
 | `club` | `name`, `speed_mph`, `path_deg`, or null without wire capture |
 | `conditions` | `lie` (`up_deg`, `right_deg`, `source`: `streamer` or `screen`) and `wind` (`speed`, `unit`, `direction_deg`), each with a `status`, or null with nothing captured |
 

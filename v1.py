@@ -10,6 +10,7 @@ Fields that need an optional capture (club data from the wire, lie and wind from
 screen) are null when it was not captured, never absent.
 """
 import base64
+import hashlib
 import json
 from datetime import datetime, timedelta, timezone
 
@@ -97,12 +98,30 @@ def _require_ids(cur):
 
 # -- synthetic (robot) rounds ----------------------------------------------------------
 
-def _synthetic_windows(cur):
-    if not _has_table(cur, "synthetic_sessions"):
+def _synthetic_sessions(cur, rounds):
+    """The swing-bot sessions that may overlap any of `rounds` (rows with started_at and ended_at), as
+    stored. The table gains a session for every bot shot, so only those near the rounds' times are read:
+    the filter compares the stored text a day wide, which no difference of format within a day defeats,
+    and _windows then decides exactly."""
+    starts = [r["started_at"] for r in rounds if r["started_at"]]
+    if not starts or not _has_table(cur, "synthetic_sessions"):
         return []
-    now = datetime.now(timezone.utc)
+    first = _t(min(starts))
+    if first is None:
+        return cur.execute("SELECT started_at, last_seen, ended_at FROM synthetic_sessions").fetchall()
+    ends = [r["ended_at"] for r in rounds]
+    last = None if None in ends else _t(max(ends))
+    day = timedelta(days=1)
+    return cur.execute(
+        "SELECT started_at, last_seen, ended_at FROM synthetic_sessions "
+        "WHERE COALESCE(ended_at, last_seen, started_at) >= ? AND (? IS NULL OR started_at <= ?)",
+        ((first - day).isoformat(), last and (last + day).isoformat(), last and (last + day).isoformat())).fetchall()
+
+
+def _windows(sessions, now):
+    """[(start, end)] of the sessions: an open one lasts until now, or SYNTHETIC_GRACE after it was last seen."""
     out = []
-    for started, seen, ended in cur.execute("SELECT started_at, last_seen, ended_at FROM synthetic_sessions"):
+    for started, seen, ended in sessions:
         a = _t(started)
         if a is None:
             continue
@@ -111,8 +130,33 @@ def _synthetic_windows(cur):
     return out
 
 
-def _is_synthetic(windows, started, ended):
-    a, b = _t(started), _t(ended) or datetime.now(timezone.utc)
+def _round_sessions(cur, r):
+    """For one round: whether a finished bot session overlaps it, and the sessions still open (rows), whose
+    overlap depends on the time. Read in SQL, so the thousands of finished sessions are never parsed here."""
+    if not r["started_at"] or not _has_table(cur, "synthetic_sessions"):
+        return False, []
+    first = _t(r["started_at"])
+    if first is None:
+        return False, []
+    last = _t(r["ended_at"])
+    # The table has no index to help. Newest first, so the first match ends the search in a bot's round.
+    closed = cur.execute(
+        "SELECT 1 FROM synthetic_sessions WHERE ended_at IS NOT NULL AND ended_at >= ? "
+        "AND julianday(ended_at) >= julianday(?) AND (? IS NULL OR julianday(started_at) <= julianday(?)) "
+        "ORDER BY id DESC LIMIT 1",
+        ((first - timedelta(days=1)).isoformat(), first.isoformat(), last and last.isoformat(),
+         last and last.isoformat())).fetchone() is not None
+    still_open = cur.execute("SELECT started_at, last_seen, ended_at FROM synthetic_sessions "
+                             "WHERE ended_at IS NULL").fetchall()
+    return closed, still_open
+
+
+def _synthetic_windows(cur, rounds):
+    return _windows(_synthetic_sessions(cur, rounds), datetime.now(timezone.utc))
+
+
+def _is_synthetic(windows, started, ended, now=None):
+    a, b = _t(started), _t(ended) or now or datetime.now(timezone.utc)
     return bool(a) and any(ws <= b and a <= we for ws, we in windows)
 
 
@@ -138,7 +182,7 @@ def _course_name(cur, slug, version):
     return row[0] if row else None
 
 
-def _round_obj(cur, r, windows):
+def _round_obj(cur, r, windows, now=None):
     return {
         "id": r["uid"],
         "course": r["course"],
@@ -151,7 +195,7 @@ def _round_obj(cur, r, windows):
         "players": _players(cur, r["round_id"]),
         "shot_count": r["shot_count"],
         "holes_played": r["holes_played"],
-        "synthetic": _is_synthetic(windows, r["started_at"], r["ended_at"]),
+        "synthetic": _is_synthetic(windows, r["started_at"], r["ended_at"], now),
     }
 
 
@@ -175,7 +219,7 @@ def list_rounds(cur, params):
     rows = cur.execute(sql, args + [limit + 1]).fetchall()
     more = len(rows) > limit
     rows = rows[:limit]
-    windows = _synthetic_windows(cur)
+    windows = _synthetic_windows(cur, rows)
     data = [_round_obj(cur, r, windows) for r in rows]
     nxt = encode_cursor({"t": rows[-1]["started_at"], "r": rows[-1]["round_id"]}) if more else None
     return {"data": data, "next": nxt}
@@ -191,7 +235,10 @@ def _round_row(cur, uid):
 
 def get_round(cur, uid):
     r = _round_row(cur, uid)
-    out = _round_obj(cur, r, _synthetic_windows(cur))
+    out = _round_obj(cur, r, [])
+    closed, sessions = _round_sessions(cur, r)
+    now = datetime.now(timezone.utc)
+    out["synthetic"] = closed or _is_synthetic(_windows(sessions, now), r["started_at"], r["ended_at"], now)
     out["holes"] = [{
         "hole": h["hole"], "par": h["par"], "handicap_index": h["handicap_index"],
         "tee": _xyz(h["tee_x"], h["tee_y"], h["tee_z"]),
@@ -291,10 +338,25 @@ def _shots_of_round(cur):
     return _SHOTS_OF_ROUND.replace("c.lie_status, ", "c.lie_status, NULL AS lie_source, ")
 
 
-def _resting(cur, round_uid):
-    """{shot uid: where it came to rest}, as bay-rules stored it."""
+def _one_shot(cur, shot_id):
+    """One shot as _SHOTS_OF_ROUND gives it, numbered in its hole by counting rather than by numbering
+    every shot of the round."""
+    sql = (_shots_of_round(cur).replace(
+        "ROW_NUMBER() OVER (PARTITION BY s.player, s.hole ORDER BY s.id) AS shot_in_hole",
+        "(SELECT COUNT(*) FROM shots x WHERE x.round_id = s.round_id AND x.player IS s.player "
+        "AND x.hole IS s.hole AND x.id <= s.id) AS shot_in_hole")
+        .replace("WHERE s.round_id = ?) ", "WHERE s.id = ?) "))
+    return cur.execute(sql, (shot_id,)).fetchone()
+
+
+def _resting(cur, round_uid, shot_uid=None):
+    """{shot uid: where it came to rest}, as bay-rules stored it: the round's shots, or one."""
     if not _has_table(cur, "context_shot_lies"):
         return {}
+    if shot_uid is not None:
+        return {r[0]: r[1] for r in cur.execute(
+            "SELECT shot_uid, resting_surface FROM context_shot_lies WHERE round_uid=? AND shot_uid=?",
+            (round_uid, shot_uid))}
     return {r[0]: r[1] for r in cur.execute(
         "SELECT shot_uid, resting_surface FROM context_shot_lies WHERE round_uid=?", (round_uid,))}
 
@@ -377,7 +439,7 @@ def get_shot(cur, uid):
     shot = cur.execute("SELECT id, round_id FROM shots WHERE id=?", (row[0],)).fetchone() if row else None
     if shot is None:
         raise ApiError(404, "not_found", "No shot with that id.")
-    s = cur.execute(_shots_of_round(cur) + "WHERE id = ?", (shot["round_id"], shot["id"])).fetchone()
+    s = _one_shot(cur, shot["id"])
     if s is None:
         raise ApiError(404, "not_found", "No shot with that id.")
     return _shot_obj(s, _resting(cur, s["round_uid"]))
@@ -579,10 +641,18 @@ def get_pace(cur, uid):
 
 # -- the present ------------------------------------------------------------------------
 
-# The round in play: the one with the latest shot, else the latest started.
+# The round in play: the one with the latest shot, else the latest started. Only the rounds of the newest
+# RECENT_SHOTS shots and the newest RECENT_ROUNDS rounds are weighed: shots are numbered in the order they
+# are stored, which strays from their created_at by a minute at most, and reading every round's shots
+# took most of a /v1/state.
+RECENT_SHOTS = 2000
+RECENT_ROUNDS = 5
 _CURRENT_ROUND = ("SELECT u.uid FROM rounds r JOIN uid_index u ON u.kind='round' AND u.row_id = r.round_id "
-                  "LEFT JOIN shots s ON s.round_id = r.round_id GROUP BY r.round_id "
-                  "ORDER BY COALESCE(MAX(s.created_at), r.started_at) DESC LIMIT 1")
+                  "LEFT JOIN shots s ON s.round_id = r.round_id "
+                  "WHERE r.round_id IN (SELECT round_id FROM shots WHERE id > (SELECT MAX(id) FROM shots) - %d "
+                  "UNION SELECT round_id FROM (SELECT round_id FROM rounds ORDER BY started_at DESC LIMIT %d)) "
+                  "GROUP BY r.round_id ORDER BY COALESCE(MAX(s.created_at), r.started_at) DESC LIMIT 1"
+                  % (RECENT_SHOTS, RECENT_ROUNDS))
 
 
 def _live(cur):
@@ -619,44 +689,79 @@ def _dialog(cur, round_id, live):
     return None
 
 
-def get_state(cur):
-    """What is happening now, in one answer: the current round, the turn, the last shot, and what
-    GSPro shows. Everything is read as stored; a part whose source has not run is null."""
+def state_parts(cur):
+    """Everything /v1/state reads from the database, for render_state. Only the round in play is read.
+    The parts stay right until the database changes, so the server keeps them until it does."""
     _require_ids(cur)
-    now = datetime.now(timezone.utc).timestamp()
     live = _live(cur)
-    lie = _screen(live.get("lie"), now, {"up_deg": "up_deg", "right_deg": "right_deg"})
-    if lie is not None:     # "streamer": GSPro's own event stream; else read off the screen
-        lie["source"] = None if lie["up_deg"] is None else live["lie"].get("source", "screen")
-    out = {"server_time": now, "round": None, "turn": None, "turn_ready": False, "last_shot": None,
-           "screen": {"lie": lie,
-                      "wind": _screen(live.get("wind"), now, {"speed": "wind_speed", "unit": "wind_unit",
-                                                              "direction_deg": "wind_dir_deg"})},
-           "club": None, "dialog": None}
-    club = live.get("club")
-    if club:
-        out["club"] = {"code": club["code"], "name": club["name"], "set_at": epoch(club["set_at"])}
+    parts = {"live": live, "round": None, "bot_played": False, "sessions": [], "started_at": None, "ended_at": None,
+             "turn": None, "turn_ready": False, "last_shot": None, "dialog": None}
     row = cur.execute(_CURRENT_ROUND).fetchone()
     if row is None:
-        return out
+        return parts
     uid = row["uid"]
     r = _round_row(cur, uid)
-    out["round"] = _round_obj(cur, r, _synthetic_windows(cur))
+    parts["round"] = _round_obj(cur, r, [])         # `synthetic` is decided at render time
+    parts["bot_played"], parts["sessions"] = _round_sessions(cur, r)
+    parts["started_at"], parts["ended_at"] = r["started_at"], r["ended_at"]
     last = cur.execute("SELECT id FROM shots WHERE round_id=? ORDER BY id DESC LIMIT 1", (r["round_id"],)).fetchone()
     if last:
-        s = cur.execute(_shots_of_round(cur) + "WHERE id = ?", (r["round_id"], last["id"])).fetchone()
-        out["last_shot"] = _shot_obj(s, _resting(cur, uid)) if s else None
+        s = _one_shot(cur, last["id"])
+        parts["last_shot"] = _shot_obj(s, _resting(cur, uid, s["uid"])) if s else None
     try:
-        out["turn"] = get_turn(cur, uid)["turn"]
-        out["turn_ready"] = True
+        parts["turn"] = get_turn(cur, uid)["turn"]
+        parts["turn_ready"] = True
     except ApiError as e:
         if e.code != "context_not_ready":
             raise
     if r["ended_at"] is None:
-        out["dialog"] = _dialog(cur, r["round_id"], live)
+        parts["dialog"] = _dialog(cur, r["round_id"], live)
     else:
-        out["turn"] = None      # a turn computed before the end is no turn now
+        parts["turn"] = None      # a turn computed before the end is no turn now
+    return parts
+
+
+def render_state(parts, now=None):
+    """The /v1/state answer from state_parts at `now` (epoch seconds): the clock, the age of the screen
+    readings, a carried reading past its time and whether a bot was playing all depend on the time."""
+    now = datetime.now(timezone.utc).timestamp() if now is None else now
+    live = parts["live"]
+    lie = _screen(live.get("lie"), now, {"up_deg": "up_deg", "right_deg": "right_deg"})
+    if lie is not None:     # "streamer": GSPro's own event stream; else read off the screen
+        lie["source"] = None if lie["up_deg"] is None else live["lie"].get("source", "screen")
+    out = {"server_time": now, "round": None, "turn": parts["turn"], "turn_ready": parts["turn_ready"],
+           "last_shot": parts["last_shot"],
+           "screen": {"lie": lie,
+                      "wind": _screen(live.get("wind"), now, {"speed": "wind_speed", "unit": "wind_unit",
+                                                              "direction_deg": "wind_dir_deg"})},
+           "club": None, "dialog": parts["dialog"]}
+    club = live.get("club")
+    if club:
+        out["club"] = {"code": club["code"], "name": club["name"], "set_at": epoch(club["set_at"])}
+    if parts["round"] is not None:
+        at = datetime.fromtimestamp(now, timezone.utc)
+        out["round"] = dict(parts["round"], synthetic=parts["bot_played"] or _is_synthetic(
+            _windows(parts["sessions"], at), parts["started_at"], parts["ended_at"], at))
     return out
+
+
+def state_etag(body):
+    """A validator for a /v1/state answer that ignores what moves with the clock alone (server_time and
+    the readings' age_s), so a poller is told 304 until something it would draw has changed."""
+    screen = {k: (None if v is None else dict(v, age_s=None)) for k, v in body["screen"].items()}
+    return etag(dict(body, server_time=None, screen=screen))
+
+
+def etag(body):
+    """An ETag for a JSON body: the same body always gives the same tag."""
+    text = json.dumps(body, sort_keys=True, separators=(",", ":")).encode()
+    return '"%s"' % hashlib.sha1(text).hexdigest()[:24]
+
+
+def get_state(cur):
+    """What is happening now, in one answer: the current round, the turn, the last shot, and what
+    GSPro shows. Everything is read as stored; a part whose source has not run is null."""
+    return render_state(state_parts(cur))
 
 
 # -- events (derived by bay-rules) ---------------------------------------------------
