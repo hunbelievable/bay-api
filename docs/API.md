@@ -163,14 +163,17 @@ data: {"seq":412,"type":"shot.recorded","at":1788212345.2,"round_id":"...","data
 | `round.started` | a round began | `course`, `gspro_version` |
 | `round.ended` | GSPro said the round is complete | (empty) |
 | `shot.recorded` | a shot has landed and is stored | `shot_id`, `player`, `hole`, `fired_at` |
+| `shot.rested` | GSPro's own record of a shot named where the ball came to rest, usually a moment after `shot.recorded`; none if no record ever matches the shot | `shot_id`, `player`, `hole`, `resting_surface` |
 | `hole.completed` | a player finished a hole | `player`, `hole`, `strokes`, `to_par`, `conceded` |
 | `penalty.opened`, `penalty.cleared` | GSPro's event stream reported water (`hazard`) or out of bounds (`ob`), and later that relief was taken (GSPro 4.2.2 and later) | `kind`, `player`, `hole`, `stroke`; `penalty.cleared` adds `cleared_stroke` and `opened_at` |
 | `turn.changed` | the turn in play moved, or an earlier answer was corrected: the newest one is the turn (only while a round is live) | `hole`, `player`, `rotation`, `on_tee`, `shot_number`, `source`, `penalty` (as in `/turn`, with the `stroke` it was hit at) |
 | `prompt.opened`, `prompt.closed` | a GSPro dialog is waiting on a tap (hazard options, a scramble pick) | `kind`, `player`, `hole` |
+| `club.changed` | the club GSPro hands the launch monitor changed (only while a round is live; the same club sent again is no change). Each round's first one says the club in effect when it began | `code`, `name`, `set_at`: `/v1/state`'s `club`. `at` is `set_at` |
+| `screen.changed` | what a page draws of the screen readings changed (only while a round is live): a new slope or wind, or a carried reading passing its time. A reading's `status` and `age_s` changing is no event, so a panel that moves and settles on the same numbers says nothing | `lie` (`up_deg`, `right_deg`) and `wind` (`speed`, `unit`, `direction_deg`), each as `/v1/state`'s `screen` has it without `status`, `age_s` and `source`; null when never read, all nulls once a carried value has expired. `at` is when the newest changed reading was taken (or expired) |
 
 `at` is when it happened in GSPro (Unix seconds), `seq` is the order they were recorded. Ids inside
 `data` are the same UUIDs the rest of the API uses; fetch `/v1/shots/{id}` or `/v1/rounds/{id}/stats`
-for the detail.
+for the detail. `shot.rested` is written only for the round in play. `club.changed` and `screen.changed` follow what GSPro shows now: they are written as the scoring service sees the change (every half second by default), so a page that draws the club, slope or wind can read `/v1/state` on them instead of polling it.
 
 **Resuming.** A new listener starts from now, so it is not flooded with history; `?since=0` asks for
 everything. A reconnecting browser sends `Last-Event-ID` itself and picks up after the last event it saw,

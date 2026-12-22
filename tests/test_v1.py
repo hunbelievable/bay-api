@@ -724,6 +724,38 @@ class State(unittest.TestCase):
         self.assertEqual((body["turn"], body["turn_ready"]), (None, False))
         self.assertIsNotNone(body["last_shot"])
 
+    @unittest.skipIf(derive is None, "bay-rules is not beside this repo")
+    def test_the_club_and_screen_events_say_what_state_draws(self):
+        """club.changed and screen.changed (bay-rules) carry /v1/state's club and screen values, so a page
+        drawing them can wait for the event instead of polling /v1/state."""
+        d = Path(tempfile.mkdtemp(dir=TMP))
+        db = d / "t.sqlite"
+        shutil.copy(DBS["live"], db)
+        c = sqlite3.connect(db)
+        c.row_factory = sqlite3.Row
+        for key, value in {
+                "lie": {"status": "ok", "values": {"up_deg": 2.4, "right_deg": -0.6}, "value_at": self.at(7),
+                        "expires_at": None, "read_at": self.at(7), "source": "screen"},
+                "wind": {"status": "ok", "values": {"wind_speed": 12, "wind_unit": "MPH", "wind_dir_deg": 90},
+                         "value_at": self.at(5), "expires_at": None, "read_at": self.at(5)},
+                "club": {"code": "I7", "name": "7 Iron", "set_at": self.at(3)}}.items():
+            c.execute("INSERT OR REPLACE INTO live_state VALUES (?,?,?)", (key, json.dumps(value), "2027-01-01"))
+        c.commit()
+        derive.refresh(c)
+        c.close()
+        s = Served(db)
+        try:
+            state = s.get("/v1/state")[2]
+            got = {e["type"]: e for e in s.get("/v1/events/recent?since=0&limit=500")[2]["data"]}
+        finally:
+            s.close()
+        club, screen = got["club.changed"], got["screen.changed"]
+        self.assertEqual((club["data"], club["at"], club["round_id"]),
+                         (state["club"], state["club"]["set_at"], state["round"]["id"]))
+        drawn = {k: {f: v for f, v in r.items() if f not in ("status", "age_s", "source")}
+                 for k, r in state["screen"].items()}
+        self.assertEqual(screen["data"], drawn)
+
     def test_a_database_from_before_live_state(self):
         body, _ = self.served(sql=["DROP TABLE live_state"])
         self.assertEqual((body["screen"], body["club"]), ({"lie": None, "wind": None}, None))
